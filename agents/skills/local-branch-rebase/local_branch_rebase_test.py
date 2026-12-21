@@ -11,6 +11,10 @@ from unittest import mock
 
 import local_branch_rebase as lbr
 
+# Hermetic git: ignore system/global config (e.g. `git secrets` commit hooks on gLinux).
+os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+
 
 def _git(repo: str, *args: str) -> str:
     res = subprocess.run(
@@ -82,7 +86,7 @@ class LocalBranchRebaseTest(unittest.TestCase):
         )
         self.assertEqual(
             _git(self.repo, "config", "branch.my-feature.base-upstream"),
-            "refs/heads/main",
+            "main",
         )
 
     def test_switch_to_branch_and_rebase_onto_lkgr(self) -> None:
@@ -108,7 +112,7 @@ class LocalBranchRebaseTest(unittest.TestCase):
         )
         self.assertEqual(
             _git(self.repo, "config", "branch.my-feature.base-upstream"),
-            "refs/heads/lkgr",
+            "lkgr",
         )
 
     def test_unstack_from_parent_feature_branch_onto_other_local_branch(self) -> None:
@@ -159,7 +163,7 @@ class LocalBranchRebaseTest(unittest.TestCase):
         )
         self.assertEqual(
             _git(self.repo, "config", "branch.child-branch.base-upstream"),
-            "refs/heads/new-parent",
+            "new-parent",
         )
 
     def test_syncs_and_preserves_gerrit_config_keys(self) -> None:
@@ -219,6 +223,95 @@ class LocalBranchRebaseTest(unittest.TestCase):
         self.assertTrue(result.dry_run)
         self.assertEqual(_git(self.repo, "rev-parse", "HEAD"), self.feature_orig)
         self.assertIsNone(lbr.get_branch_config_value(self.repo, "my-feature", "base"))
+
+
+class GclientCheckoutRebaseTest(unittest.TestCase):
+    """In gclient checkouts, base branches resolve to origin/* instead of local branches."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        root = self.tmpdir.name
+        self.origin = os.path.join(root, "origin.git")
+        self.checkout = os.path.join(root, "checkout")
+        self.repo = os.path.join(self.checkout, "src")
+        os.makedirs(self.repo)
+        with open(os.path.join(self.checkout, ".gclient"), "w", encoding="utf-8") as f:
+            f.write("solutions = []\n")
+
+        _git(root, "init", "--bare", "-b", "main", self.origin)
+        _git(self.repo, "init", "-b", "main")
+        _git(self.repo, "config", "user.name", "Test User")
+        _git(self.repo, "config", "user.email", "test@chromium.org")
+        _git(self.repo, "remote", "add", "origin", self.origin)
+
+        self.c1 = self._commit_file("README.md", "base\n", "c1")
+        _git(self.repo, "push", "-q", "origin", "main", "main:lkgr")
+        # Feature branch tracking origin/main, forked at c1.
+        _git(self.repo, "checkout", "-q", "-b", "my-feature", "--track", "origin/main")
+        self.feature_orig = self._commit_file("feature.cc", "int x = 1;\n", "Add feature")
+        # Advance origin/main and origin/lkgr remotely; the local `main` stays stale at c1.
+        _git(self.repo, "checkout", "-q", "--detach", self.c1)
+        self.c2 = self._commit_file("main_only.txt", "main\n", "c2")
+        _git(self.repo, "push", "-q", "origin", "HEAD:main", "HEAD:lkgr")
+        self.c3 = self._commit_file("main_only2.txt", "main2\n", "c3")
+        _git(self.repo, "push", "-q", "origin", "HEAD:main")
+        _git(self.repo, "fetch", "-q", "origin")
+        _git(self.repo, "checkout", "-q", "my-feature")
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def _commit_file(self, relpath: str, content: str, message: str) -> str:
+        with open(os.path.join(self.repo, relpath), "w", encoding="utf-8") as f:
+            f.write(content)
+        _git(self.repo, "add", relpath)
+        _git(self.repo, "commit", "-q", "-m", message)
+        return _git(self.repo, "rev-parse", "HEAD")
+
+    def _assert_tracks_remote(self, name: str, sha: str) -> None:
+        self.assertEqual(_git(self.repo, "rev-parse", "HEAD^"), sha)
+        self.assertEqual(_git(self.repo, "config", "branch.my-feature.remote"), "origin")
+        self.assertEqual(_git(self.repo, "config", "branch.my-feature.merge"), f"refs/heads/{name}")
+        self.assertEqual(_git(self.repo, "config", "branch.my-feature.base"), sha)
+        self.assertEqual(
+            _git(self.repo, "config", "branch.my-feature.base-upstream"), f"origin/{name}"
+        )
+        self.assertEqual(
+            _git(self.repo, "rev-parse", "--abbrev-ref", "my-feature@{upstream}"), f"origin/{name}"
+        )
+
+    def test_default_upstream_is_origin_main(self) -> None:
+        result = lbr.rebase_and_update_branch(cwd=self.repo, offline=True)
+        self.assertEqual(result.upstream, "origin/main")
+        self.assertEqual(result.upstream_ref, "refs/remotes/origin/main")
+        self._assert_tracks_remote("main", self.c3)
+
+    def test_main_resolves_to_origin_main_even_if_stale_local_main_exists(self) -> None:
+        self.assertTrue(lbr.local_branch_exists(self.repo, "main"))  # stale at c1
+        lbr.rebase_and_update_branch(cwd=self.repo, upstream="main", offline=True)
+        self._assert_tracks_remote("main", self.c3)
+
+    def test_lkgr_resolves_to_origin_lkgr_without_creating_local_lkgr(self) -> None:
+        lbr.rebase_and_update_branch(cwd=self.repo, upstream="lkgr", offline=True)
+        self._assert_tracks_remote("lkgr", self.c2)
+        self.assertFalse(lbr.local_branch_exists(self.repo, "lkgr"))
+
+    def test_local_parent_branch_still_supported(self) -> None:
+        _git(self.repo, "checkout", "-q", "-b", "parent", "origin/main")
+        parent_sha = self._commit_file("parent.cc", "p\n", "Parent")
+        lbr.rebase_and_update_branch(
+            cwd=self.repo, branch="my-feature", upstream="parent", offline=True
+        )
+        self.assertEqual(_git(self.repo, "rev-parse", "HEAD^"), parent_sha)
+        self.assertEqual(_git(self.repo, "config", "branch.my-feature.remote"), ".")
+        self.assertEqual(_git(self.repo, "config", "branch.my-feature.base-upstream"), "parent")
+
+    def test_non_gclient_repo_falls_back_to_origin_when_no_local_branch(self) -> None:
+        os.remove(os.path.join(self.checkout, ".gclient"))
+        _git(self.repo, "branch", "-D", "main")
+        result = lbr.rebase_and_update_branch(cwd=self.repo, offline=True)
+        self.assertEqual(result.upstream, "origin/main")
+        self._assert_tracks_remote("main", self.c3)
 
 
 if __name__ == "__main__":

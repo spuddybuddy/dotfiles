@@ -184,13 +184,42 @@ def find_gclient_root(cwd=None):
     path = parent
 
 
-def gclient_sync(cwd=None):
-  """Checks out main and runs `gclient sync -D` so dependencies match the updated main."""
+def get_head_commit(cwd=None):
+  """Returns the commit SHA of HEAD, or None."""
+  result = subprocess.run(['git', 'rev-parse', '--verify', '--quiet', 'HEAD'], cwd=cwd, text=True, capture_output=True)
+  return result.stdout.strip() if result.returncode == 0 else None
+
+
+def gclient_sync(remote='origin', cwd=None):
+  """Checks out <remote>/main (detached) and runs `gclient sync -D` so dependencies match it.
+
+  In gclient checkouts arborist does not keep a local `main` branch, so the updated
+  remote-tracking ref is checked out with a detached HEAD instead.
+  """
   print("\n--- Running gclient sync -D ---")
-  if get_current_branch(cwd=cwd) != 'main':
-    print("Checking out 'main' so dependencies are synced to the updated main...")
-    run_command(['git', 'checkout', 'main'], cwd=cwd)
+  print(f"Checking out '{remote}/main' (detached) so dependencies are synced to the updated main...")
+  run_command(['git', 'checkout', '--detach', f'{remote}/main'], cwd=cwd)
   run_command(['gclient', 'sync', '-D'], cwd=cwd)
+
+
+def warn_about_local_base_branches(cwd=None):
+  """Points out local base branches (and branches tracking them) that arborist no longer maintains."""
+  stale = [b for b in CANDIDATE_BASE_BRANCHES if branch_exists(b, cwd=cwd)]
+  if not stale:
+    return
+  result = subprocess.run(
+      ['git', 'for-each-ref', '--format=%(refname:short) %(upstream:short)', 'refs/heads/'],
+      cwd=cwd, text=True, capture_output=True)
+  trackers = {}
+  for line in result.stdout.splitlines():
+    name, _, upstream = line.partition(' ')
+    if upstream in stale and name not in stale:
+      trackers.setdefault(upstream, []).append(name)
+  print("\nNote: gclient checkouts should not keep local base branches; arborist no longer creates or updates them.")
+  for b in stale:
+    print(f"  - Local '{b}' exists (not updated). Delete it with: git branch -D {b}")
+    for t in trackers.get(b, []):
+      print(f"      '{t}' tracks local '{b}'; retarget it first with: git branch -u origin/{b} {t}")
 
 
 def is_rebase_in_progress(cwd=None):
@@ -248,6 +277,12 @@ def update_base_branches(no_fetch=False, cwd=None):
   else:
     print("\nSkipping remote fetch (--no-fetch specified).")
 
+  original_head = get_head_commit(cwd=repo_dir)
+
+  # --- gclient (Chromium-style) checkouts: only remote-tracking refs are maintained ---
+  if find_gclient_root(cwd=repo_dir):
+    return update_gclient_checkout(no_fetch, original_branch, original_head, cwd=repo_dir)
+
   # Ensure local base branches exist and track origin
   ensure_base_branches(cwd=repo_dir)
 
@@ -274,31 +309,54 @@ def update_base_branches(no_fetch=False, cwd=None):
   if not updated_any:
     print(f"Warning: None of the standard base branches ({', '.join(CANDIDATE_BASE_BRANCHES)}) were found on remote '{target_remote}'.", file=sys.stderr)
 
-  # --- Sync gclient dependencies for Chromium-style checkouts ---
-  if 'main' in updated_branches and 'lkgr' in updated_branches and find_gclient_root(cwd=repo_dir):
-    if no_fetch:
-      print("\nSkipping gclient sync (--no-fetch specified).")
-    else:
-      try:
-        gclient_sync(cwd=repo_dir)
-      except RunCommandError as e:
-        print(f"Error: gclient sync failed: {e}", file=sys.stderr)
-        return False
+  restore_original_head(original_branch, original_head, cwd=repo_dir)
+  print("\nBase branch update finished.")
+  return True
 
-  # --- Restore original branch ---
-  current_branch = get_current_branch(cwd=repo_dir)
-  if original_branch and original_branch != current_branch and branch_exists(original_branch, cwd=repo_dir):
-    print(f"\n--- Restoring original branch '{original_branch}' ---")
-    run_command(['git', 'checkout', original_branch], cwd=repo_dir)
-    print(f"Restored to branch '{original_branch}'.")
 
+def restore_original_head(original_branch, original_head, cwd=None):
+  """Checks out the original branch again, or the original commit if HEAD was detached."""
+  current_branch = get_current_branch(cwd=cwd)
+  if original_branch:
+    if original_branch != current_branch and branch_exists(original_branch, cwd=cwd):
+      print(f"\n--- Restoring original branch '{original_branch}' ---")
+      run_command(['git', 'checkout', original_branch], cwd=cwd)
+      print(f"Restored to branch '{original_branch}'.")
+  elif original_head and (current_branch or get_head_commit(cwd=cwd) != original_head):
+    print(f"\n--- Restoring original detached HEAD {original_head[:12]} ---")
+    run_command(['git', 'checkout', '--detach', original_head], cwd=cwd)
+
+
+def update_gclient_checkout(no_fetch, original_branch, original_head, cwd=None):
+  """Updates a gclient (Chromium-style) checkout without local base branches.
+
+  The fetch above already updated origin/main and origin/lkgr. Local branches should
+  track those remote-tracking refs directly (the depot_tools convention), so no local
+  `main` / `lkgr` branch is created, checked out, or rebased here.
+  """
+  print("\nDetected gclient checkout: keeping only remote-tracking base refs (origin/main, origin/lkgr) up to date.")
+  warn_about_local_base_branches(cwd=cwd)
+
+  if no_fetch:
+    print("\nSkipping gclient sync (--no-fetch specified).")
+  elif not remote_branch_exists('main', remote='origin', cwd=cwd):
+    print("Warning: origin/main not found; skipping gclient sync.", file=sys.stderr)
+  else:
+    try:
+      gclient_sync(remote='origin', cwd=cwd)
+    except RunCommandError as e:
+      print(f"Error: gclient sync failed: {e}", file=sys.stderr)
+      restore_original_head(original_branch, original_head, cwd=cwd)
+      return False
+
+  restore_original_head(original_branch, original_head, cwd=cwd)
   print("\nBase branch update finished.")
   return True
 
 
 if __name__ == '__main__':
   parser = argparse.ArgumentParser(description="Arborist: Git branch management utility (GitHub & Git-on-Borg).")
-  parser.add_argument('--update', '-u', action='store_true', help="Update base tracking branches (main, master, lkgr, gh-pages) from remote origin. In gclient (Chromium) checkouts, also runs `gclient sync -D` after main and lkgr are updated.")
+  parser.add_argument('--update', '-u', action='store_true', help="Update base tracking branches (main, master, lkgr, gh-pages) from remote origin. In gclient (Chromium) checkouts, only the remote-tracking refs (origin/main, origin/lkgr) are fetched -- no local base branches are created or updated -- and `gclient sync -D` is run against origin/main.")
   parser.add_argument('--no-fetch', '-n', action='store_true', help="Skip fetching remote updates (and gclient sync).")
   args = parser.parse_args()
 

@@ -27,7 +27,12 @@ for candidate_dir in DEPOT_TOOLS_CANDIDATES:
         break
 
 DEFAULT_HOST = "https://chromium-review.googlesource.com"
+# Default upstream outside gclient checkouts (a local `main` branch).
 DEFAULT_UPSTREAM = "main"
+# In gclient (Chromium-style) checkouts there are no local base branches: these names
+# resolve to the remote-tracking refs `origin/<name>` instead (the depot_tools convention).
+GCLIENT_BASE_BRANCHES = ("main", "master", "lkgr")
+GCLIENT_DEFAULT_UPSTREAM = "origin/main"
 
 TRACKING_CONFIG_KEYS = [
     "remote",
@@ -56,10 +61,25 @@ class BranchConfigSnapshot:
 
 
 @dataclass
+class Upstream:
+    """A resolved upstream: a local branch or a remote-tracking branch."""
+
+    short: str  # e.g. `parent-branch` or `origin/main` (what depot_tools' `upstream()` returns)
+    ref: str  # e.g. `refs/heads/parent-branch` or `refs/remotes/origin/main`
+    remote: str  # `.` for a local branch, else the remote name (e.g. `origin`)
+    merge: str  # value for `branch.<b>.merge`, e.g. `refs/heads/main`
+
+    @property
+    def is_local(self) -> bool:
+        return self.remote == "."
+
+
+@dataclass
 class RebaseResult:
     repo_root: str
     branch: str
     upstream: str
+    upstream_ref: str
     switched_from: Optional[str]
     old_head: str
     new_head: str
@@ -102,6 +122,85 @@ def run_git(
         stderr=subprocess.PIPE,
         text=True,
         check=check,
+    )
+
+
+def find_gclient_root(path: str) -> Optional[str]:
+    """Returns the directory containing a `.gclient` file at or above `path`, or None."""
+    path = os.path.abspath(path)
+    while True:
+        if os.path.isfile(os.path.join(path, ".gclient")):
+            return path
+        parent = os.path.dirname(path)
+        if parent == path:
+            return None
+        path = parent
+
+
+def is_gclient_checkout(repo_root: str) -> bool:
+    return find_gclient_root(repo_root) is not None
+
+
+def default_upstream(repo_root: str) -> str:
+    return GCLIENT_DEFAULT_UPSTREAM if is_gclient_checkout(repo_root) else DEFAULT_UPSTREAM
+
+
+def ref_exists(repo_root: str, ref: str) -> bool:
+    res = run_git(["show-ref", "--verify", "--quiet", ref], cwd=repo_root, check=False)
+    return res.returncode == 0
+
+
+def list_remotes(repo_root: str) -> List[str]:
+    res = run_git(["remote"], cwd=repo_root, check=False)
+    return [r.strip() for r in res.stdout.splitlines() if r.strip()] if res.returncode == 0 else []
+
+
+def _remote_upstream(remote: str, name: str) -> Upstream:
+    return Upstream(
+        short=f"{remote}/{name}",
+        ref=f"refs/remotes/{remote}/{name}",
+        remote=remote,
+        merge=f"refs/heads/{name}",
+    )
+
+
+def _local_upstream(name: str) -> Upstream:
+    return Upstream(short=name, ref=f"refs/heads/{name}", remote=".", merge=f"refs/heads/{name}")
+
+
+def resolve_upstream(repo_root: str, name: str) -> Upstream:
+    """Resolves `name` to a local branch or a remote-tracking branch.
+
+    - `refs/heads/X` -> local branch X; `refs/remotes/R/X` or `R/X` -> remote-tracking R/X.
+    - In gclient checkouts, `main` / `master` / `lkgr` always resolve to `origin/<name>`
+      (local base branches are not maintained there, even if a stale one exists).
+    - Otherwise a local branch wins, falling back to `origin/<name>`.
+    """
+    name = name.strip()
+    if name.startswith("refs/heads/"):
+        local = name[len("refs/heads/") :]
+        if not local_branch_exists(repo_root, local):
+            raise RuntimeError(f"Local branch '{local}' does not exist in {repo_root}.")
+        return _local_upstream(local)
+    if name.startswith("refs/remotes/"):
+        name = name[len("refs/remotes/") :]
+
+    remote, _, rest = name.partition("/")
+    if rest and remote in list_remotes(repo_root) and ref_exists(repo_root, f"refs/remotes/{name}"):
+        return _remote_upstream(remote, rest)
+
+    if (
+        is_gclient_checkout(repo_root)
+        and name in GCLIENT_BASE_BRANCHES
+        and ref_exists(repo_root, f"refs/remotes/origin/{name}")
+    ):
+        return _remote_upstream("origin", name)
+    if local_branch_exists(repo_root, name):
+        return _local_upstream(name)
+    if ref_exists(repo_root, f"refs/remotes/origin/{name}"):
+        return _remote_upstream("origin", name)
+    raise RuntimeError(
+        f"Upstream '{name}' is neither a local branch nor a remote-tracking branch in {repo_root}."
     )
 
 
@@ -276,14 +375,18 @@ def run_map_branches(repo_root: str) -> Optional[str]:
 def rebase_and_update_branch(
     cwd: str = ".",
     branch: Optional[str] = None,
-    upstream: str = DEFAULT_UPSTREAM,
+    upstream: Optional[str] = None,
     old_base: Optional[str] = None,
     use_config_onto: bool = True,
     update_config_only: bool = False,
     offline: bool = False,
     dry_run: bool = False,
 ) -> RebaseResult:
-    """Rebase local `branch` onto local `upstream` and update .git/config."""
+    """Rebase local `branch` onto `upstream` and update .git/config.
+
+    `upstream` may be a local branch or a remote-tracking branch such as `origin/main`.
+    It defaults to `origin/main` in gclient checkouts and to local `main` elsewhere.
+    """
     repo_root = get_repo_root(cwd)
 
     if is_rebase_in_progress(repo_root) and not update_config_only:
@@ -300,18 +403,13 @@ def rebase_and_update_branch(
             "HEAD is currently detached; pass `--branch <local-branch>` explicitly."
         )
 
-    target_upstream = normalize_local_branch(upstream)
-    if target_branch == target_upstream:
-        raise RuntimeError(
-            f"Source branch '{target_branch}' and upstream branch '{target_upstream}' cannot be the same."
-        )
-
     if not local_branch_exists(repo_root, target_branch):
         raise RuntimeError(f"Local branch '{target_branch}' does not exist in {repo_root}.")
-    if not local_branch_exists(repo_root, target_upstream):
+    up = resolve_upstream(repo_root, upstream or default_upstream(repo_root))
+    target_upstream = up.short
+    if up.ref == f"refs/heads/{target_branch}":
         raise RuntimeError(
-            f"Local upstream branch '{target_upstream}' does not exist in {repo_root}. "
-            f"(Expected refs/heads/{target_upstream}.)"
+            f"Source branch '{target_branch}' and upstream branch '{target_upstream}' cannot be the same."
         )
 
     if not update_config_only:
@@ -324,7 +422,7 @@ def rebase_and_update_branch(
 
     before_config = read_branch_config_snapshot(repo_root, target_branch)
     old_head = rev_parse(repo_root, f"refs/heads/{target_branch}") or ""
-    upstream_sha = rev_parse(repo_root, f"refs/heads/{target_upstream}") or ""
+    upstream_sha = rev_parse(repo_root, up.ref) or ""
 
     # Determine whether an explicit or stacked non-ancestor old base should be passed to --onto
     resolved_onto_base: Optional[str] = None
@@ -341,13 +439,11 @@ def rebase_and_update_branch(
             # Only use `--onto <upstream> <cfg_base>` automatically when unstacking from
             # a parent commit that is NOT already an ancestor of `<upstream>`. When
             # `<cfg_base>` is already an ancestor of `<upstream>` (e.g. rebasing along
-            # `main` or `lkgr`), plain `git rebase <upstream>` is used directly.
+            # `origin/main` or `origin/lkgr`), plain `git rebase <upstream>` is used directly.
             if (
                 parsed_cfg_base
                 and is_ancestor(repo_root, parsed_cfg_base, f"refs/heads/{target_branch}")
-                and not is_ancestor(
-                    repo_root, parsed_cfg_base, f"refs/heads/{target_upstream}"
-                )
+                and not is_ancestor(repo_root, parsed_cfg_base, up.ref)
             ):
                 resolved_onto_base = parsed_cfg_base
 
@@ -356,10 +452,12 @@ def rebase_and_update_branch(
         switched_from = current_branch or "(detached HEAD)"
 
     planned_config = BranchConfigSnapshot(values=dict(before_config.values))
-    planned_config.values["remote"] = "."
-    planned_config.values["merge"] = f"refs/heads/{target_upstream}"
+    planned_config.values["remote"] = up.remote
+    planned_config.values["merge"] = up.merge
     planned_config.values["base"] = upstream_sha
-    planned_config.values["base-upstream"] = f"refs/heads/{target_upstream}"
+    # depot_tools compares `base-upstream` with `git rev-parse --abbrev-ref <b>@{upstream}`
+    # (e.g. `origin/main` or `parent-branch`) and ignores `base` when they differ.
+    planned_config.values["base-upstream"] = up.short
 
     cl_issue = before_config.get("gerritissue")
     gerrit_synced = False
@@ -391,6 +489,7 @@ def rebase_and_update_branch(
             repo_root=repo_root,
             branch=target_branch,
             upstream=target_upstream,
+            upstream_ref=up.ref,
             switched_from=switched_from,
             old_head=old_head,
             new_head="(dry-run: unchanged)",
@@ -410,10 +509,10 @@ def rebase_and_update_branch(
             err = checkout_res.stderr.strip() or checkout_res.stdout.strip()
             raise RuntimeError(f"Failed to switch to branch '{target_branch}': {err}")
 
-    # Set upstream tracking before rebasing (`remote = .`, `merge = refs/heads/<upstream>`),
+    # Set upstream tracking before rebasing (`remote = .` or `origin`, `merge = refs/heads/<name>`),
     # matching: `git branch --set-upstream-to=<upstream>`
     set_upstream_res = run_git(
-        ["branch", f"--set-upstream-to={target_upstream}", target_branch],
+        ["branch", f"--set-upstream-to={up.ref}", target_branch],
         cwd=repo_root,
         check=False,
     )
@@ -428,12 +527,12 @@ def rebase_and_update_branch(
             rebase_cmd = [
                 "rebase",
                 "--onto",
-                target_upstream,
+                up.ref,
                 resolved_onto_base,
                 target_branch,
             ]
         else:
-            rebase_cmd = ["rebase", target_upstream]
+            rebase_cmd = ["rebase", up.ref]
 
         rebase_res = run_git(rebase_cmd, cwd=repo_root, check=False)
         if rebase_res.returncode != 0:
@@ -470,6 +569,7 @@ def rebase_and_update_branch(
         repo_root=repo_root,
         branch=target_branch,
         upstream=target_upstream,
+        upstream_ref=up.ref,
         switched_from=switched_from,
         old_head=old_head,
         new_head=new_head,
@@ -496,7 +596,7 @@ def format_result_markdown(result: RebaseResult) -> str:
             if result.switched_from
             else " (already checked out)"
         ),
-        f"- **New Upstream Tracking Branch**: `{result.upstream}` (`refs/heads/{result.upstream}` @ `{result.upstream_sha[:12]}`)",
+        f"- **New Upstream Tracking Branch**: `{result.upstream}` (`{result.upstream_ref}` @ `{result.upstream_sha[:12]}`)",
         f"- **HEAD**: `{result.old_head[:12]}` -> `{result.new_head[:12] if not result.dry_run else result.new_head}`",
     ]
     if result.used_onto_base:
@@ -549,8 +649,10 @@ def format_result_markdown(result: RebaseResult) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Rebase a local Git branch onto a local tracking branch (default: main, "
-            "or lkgr / another local branch) and update depot_tools & Gerrit keys in .git/config."
+            "Rebase a local Git branch onto an upstream branch and update depot_tools & Gerrit "
+            "keys in .git/config. The upstream defaults to origin/main in gclient (Chromium) "
+            "checkouts, where main/lkgr resolve to origin/main / origin/lkgr, and to local "
+            "main elsewhere. Any local branch (e.g. a stacked parent) can also be used."
         )
     )
     parser.add_argument(
@@ -558,14 +660,15 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         default=None,
         metavar="UPSTREAM",
-        help="New local upstream branch to rebase onto and track (default: main, or e.g. lkgr or another local branch).",
+        help="Upstream to rebase onto and track: a local branch (e.g. a stacked parent) or a "
+        "remote-tracking branch (e.g. origin/lkgr). Default: origin/main in gclient checkouts, else main.",
     )
     parser.add_argument(
         "-u",
         "--upstream",
         dest="upstream_flag",
         default=None,
-        help="New local upstream branch to rebase onto and track (default: main).",
+        help="Same as UPSTREAM (default: origin/main in gclient checkouts, else main).",
     )
     parser.add_argument(
         "-b",
@@ -610,7 +713,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    upstream = args.upstream_flag or args.upstream_pos or DEFAULT_UPSTREAM
+    upstream = args.upstream_flag or args.upstream_pos
 
     try:
         result = rebase_and_update_branch(
