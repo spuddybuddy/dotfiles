@@ -23,4 +23,6 @@ function myprompt() {
   PS1="[\u@\h ${PWD/$HOME/~}]$ "
 }
 
+alias unfuck="printf '\e[?1000l\e[?1002l\e[?1003l\e[?1006l'"
+
 source_if_readable $HOME/gob/dotfiles/.aliases
