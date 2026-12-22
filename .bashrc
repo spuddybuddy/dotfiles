@@ -25,8 +25,16 @@ if [ -n "${PS1}"  ]; then
   source_if_readable /etc/bash_completion
   source_if_readable $HOME/github/spuddybuddy/dotfiles/aliases.sh
   
-  # Set the prompt to something reasonable.
-  export PROMPT_COMMAND=myprompt
+  # Set the prompt to something reasonable. Append to PROMPT_COMMAND (once)
+  # instead of replacing it, so hooks added earlier (e.g. Rift's) keep running.
+  case ";${PROMPT_COMMAND:-};" in
+    *";myprompt;"*)
+      ;;
+    *)
+      PROMPT_COMMAND="${PROMPT_COMMAND:+${PROMPT_COMMAND};}myprompt"
+      ;;
+  esac
+  export PROMPT_COMMAND
   unset MAILCHECK
   unset noclobber
 fi
@@ -39,4 +47,3 @@ source_if_readable $HOME/gob/dotfiles/.bashrc
 
 export SKIP_GCE_AUTH_FOR_GIT=1
 alias gcert-cloudtop='gcert && ssh -t cloudtop gcert' # Added by pndmcp extension install script
-
